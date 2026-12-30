@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import ctypes
 import datetime as _dt
+import hmac
 import io
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import socket
 import struct
@@ -568,7 +570,7 @@ input{border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.07);col
 const code=document.getElementById('code'),msg=document.getElementById('msg'),status=document.getElementById('status');
 code.value=localStorage.getItem('wn_code')||''; code.oninput=()=>{localStorage.setItem('wn_code',code.value);poll()};
 document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));b.classList.add('on');document.querySelectorAll('.panel').forEach(x=>x.classList.remove('on'));document.getElementById('p-'+b.dataset.m).classList.add('on')});
-async function act(a,v){try{const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:code.value.trim(),action:a,value:v||''})});const j=await r.json();msg.textContent=j.ok?'':'Wrong pairing code';if(!j.ok)setTimeout(poll,10)}catch(e){msg.textContent='PC unreachable'}}
+async function act(a,v){try{const r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-WinNotch':'1'},body:JSON.stringify({code:code.value.trim(),action:a,value:v||''})});const j=await r.json();msg.textContent=j.ok?'':'Wrong pairing code';if(!j.ok)setTimeout(poll,10)}catch(e){msg.textContent='PC unreachable'}}
 document.querySelectorAll('[data-a]').forEach(b=>b.onclick=()=>act(b.dataset.a,b.dataset.v));
 let last=null;const pad=document.getElementById('pad');
 pad.addEventListener('pointerdown',e=>{pad.setPointerCapture(e.pointerId);last=[e.clientX,e.clientY];pad.style.background='rgba(255,255,255,.13)'});
@@ -593,15 +595,74 @@ class PhoneDeckService(QObject):
         self.state_cb = state_cb
         self.server = None
         self.thread = None
-        self.code = str(settings.get("phone_deck_code") or self._new_code())
+        self.code = self._new_code()
         self.mode = str(settings.get("phone_deck_mode") or "Music")
         self.running = False
         self.phones = {}
         self.error = ""
+        self._fails = {}          # client ip -> (failed_count, lock_until)
+        self._fail_lock = threading.Lock()
+        # Pairing codes are per-session and never written to disk.
+        try:
+            self.settings.pop("phone_deck_code", None)
+        except Exception:
+            pass
 
     def _new_code(self) -> str:
-        import random
-        return f"{random.randint(0, 999999):06d}"
+        return f"{secrets.randbelow(1_000_000):06d}"
+
+    MAX_FAILS = 5
+    LOCK_SECONDS = 60
+    ACTIONS = {"prev", "toggle", "next", "click", "rclick", "move", "app",
+               "volup", "voldown", "mute", "screenshot", "lock", "sleep"}
+    APPS = {"notepad", "explorer", "calc", "browser", "terminal", "settings"}
+
+    def _code_ok(self, code: str) -> bool:
+        return bool(code) and hmac.compare_digest(str(code), self.code)
+
+    def _locked(self, ip: str) -> bool:
+        with self._fail_lock:
+            rec = self._fails.get(ip)
+            if not rec:
+                return False
+            fails, until = rec
+            if until and time.time() < until:
+                return True
+            if until and time.time() >= until:
+                self._fails.pop(ip, None)
+            return False
+
+    def _fail(self, ip: str):
+        with self._fail_lock:
+            now = time.time()
+            fails, until = self._fails.get(ip, (0, 0.0))
+            fails += 1
+            if fails >= self.MAX_FAILS:
+                until = now + self.LOCK_SECONDS
+                fails = 0
+                try:
+                    win_utils.log(f"Phone Deck: too many failed pairing attempts from {ip}; locked for {self.LOCK_SECONDS}s")
+                except Exception:
+                    pass
+            self._fails[ip] = (fails, until)
+            if len(self._fails) > 128:
+                self._fails = {k: v for k, v in self._fails.items() if v[1] and v[1] > now}
+
+    def _succeed(self, ip: str):
+        with self._fail_lock:
+            self._fails.pop(ip, None)
+
+    def _authorize(self, handler, code: str) -> bool:
+        ip = handler.client_address[0]
+        if self._locked(ip):
+            handler._send({"ok": False, "reason": "Too many attempts - try again later"}, status=429)
+            return False
+        if not self._code_ok(code):
+            self._fail(ip)
+            handler._send({"ok": False, "reason": "Wrong pairing code"}, status=401)
+            return False
+        self._succeed(ip)
+        return True
 
     def ip(self) -> str:
         try:
@@ -636,6 +697,17 @@ class PhoneDeckService(QObject):
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                if ctype.startswith("text/html"):
+                    self.send_header(
+                        "Content-Security-Policy",
+                        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                        "connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; "
+                        "frame-ancestors 'none'")
+                else:
+                    self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
                 self.end_headers()
                 try:
                     self.wfile.write(body)
@@ -643,12 +715,12 @@ class PhoneDeckService(QObject):
                     pass
 
             def do_GET(self):
-                if self.path.startswith("/api/state"):
+                path = self.path.split("?", 1)[0]
+                if path == "/api/state":
                     from urllib.parse import urlparse, parse_qs
                     q = parse_qs(urlparse(self.path).query)
                     code = (q.get("code") or [""])[0]
-                    if code != svc.code:
-                        self._send({"ok": False, "reason": "Enter the pairing code shown on your PC"})
+                    if not svc._authorize(self, code):
                         return
                     svc.phones[self.client_address[0]] = time.time()
                     svc.phones = {k: v for k, v in svc.phones.items() if time.time() - v < 20}
@@ -656,50 +728,90 @@ class PhoneDeckService(QObject):
                     self._send({"ok": True, "mode": svc.mode, "phones": max(1, len(svc.phones)),
                                 "title": st.get("title", ""), "artist": st.get("artist", "")})
                     return
-                if self.path.startswith("/api/action"):
-                    from urllib.parse import urlparse, parse_qs
-                    q = parse_qs(urlparse(self.path).query)
-                    code = (q.get("code") or [""])[0]
-                    act = (q.get("action") or [""])[0]
-                    if code != svc.code:
-                        self._send({"ok": False})
-                        return
-                    svc.phones[self.client_address[0]] = time.time()
-                    svc.action.emit(act, {})
-                    self._send({"ok": True})
+                if path == "/api/action":
+                    # Actions must never be triggerable by a simple GET / <img> tag.
+                    self._send({"ok": False, "error": "POST required"}, status=405)
                     return
-                if self.path in ("/", "/index.html"):
+                if path in ("/", "/index.html"):
                     self._send(_PHONE_HTML.encode("utf-8"), "text/html; charset=utf-8")
                     return
                 self._send({"ok": False}, status=404)
 
             def do_POST(self):
-                if not self.path.startswith("/api/action"):
+                path = self.path.split("?", 1)[0]
+                if path != "/api/action":
                     self._send({"ok": False}, status=404)
+                    return
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                origin = (self.headers.get("Origin") or "").strip()
+                host = (self.headers.get("Host") or "").strip()
+                if ctype != "application/json":
+                    self._send({"ok": False, "error": "json required"}, status=415)
+                    return
+                if origin and host and origin != f"http://{host}":
+                    self._send({"ok": False, "error": "cross-origin denied"}, status=403)
+                    return
+                if (self.headers.get("X-WinNotch") or "").strip() != "1":
+                    self._send({"ok": False, "error": "missing header"}, status=403)
                     return
                 try:
                     n = int(self.headers.get("Content-Length") or 0)
-                    payload = json.loads(self.rfile.read(min(n, 4096)).decode("utf-8"))
+                except Exception:
+                    n = -1
+                if n < 0 or n > 4096:
+                    self._send({"ok": False, "error": "body too large"}, status=413)
+                    return
+                try:
+                    payload = json.loads(self.rfile.read(n).decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        payload = {}
                 except Exception:
                     payload = {}
-                if str(payload.get("code", "")) != svc.code:
-                    self._send({"ok": False, "error": "pairing"})
+                if not svc._authorize(self, str(payload.get("code", ""))):
                     return
+                act = str(payload.get("action", ""))
+                value = payload.get("value")
+                if act not in svc.ACTIONS:
+                    self._send({"ok": False, "error": "unknown action"}, status=400)
+                    return
+                if act == "app" and str(value or "") not in svc.APPS:
+                    self._send({"ok": False, "error": "unknown app"}, status=400)
+                    return
+                if act == "move":
+                    if not isinstance(value, dict):
+                        self._send({"ok": False, "error": "bad value"}, status=400)
+                        return
+                    try:
+                        dx = float(value.get("dx", 0.0)); dy = float(value.get("dy", 0.0))
+                    except Exception:
+                        self._send({"ok": False, "error": "bad value"}, status=400)
+                        return
+                    if not (math.isfinite(dx) and math.isfinite(dy)) or abs(dx) > 500 or abs(dy) > 500:
+                        self._send({"ok": False, "error": "bad value"}, status=400)
+                        return
+                    value = {"dx": dx, "dy": dy}
                 svc.phones[self.client_address[0]] = time.time()
                 svc.phones = {k: v for k, v in svc.phones.items() if time.time() - v < 20}
-                svc.action.emit(str(payload.get("action", "")), payload.get("value"))
+                svc.action.emit(act, value)
                 self._send({"ok": True})
 
         try:
-            self.server = ThreadingHTTPServer(("0.0.0.0", self.port), Handler)
+            # Fresh pairing code for every session; bind to the LAN address only
+            # (or loopback when there is no LAN), not every interface.
+            self.code = self._new_code()
+            with self._fail_lock:
+                self._fails.clear()
+            bind_host = self.ip()
+            if not bind_host or bind_host == "0.0.0.0":
+                bind_host = "127.0.0.1"
+            self.server = ThreadingHTTPServer((bind_host, self.port), Handler)
             self.server.daemon_threads = True
             self.thread = threading.Thread(target=self.server.serve_forever, name="WinNotchPhoneDeck", daemon=True)
             self.thread.start()
             self.running = True
             self.error = ""
             try:
-                self.settings["phone_deck_code"] = self.code
-                self.save_cb()
+                self.settings.pop("phone_deck_code", None)
             except Exception:
                 pass
             self.changed.emit()
@@ -731,9 +843,10 @@ class PhoneDeckService(QObject):
 
     def refresh(self):
         self.code = self._new_code()
+        with self._fail_lock:
+            self._fails.clear()
         try:
-            self.settings["phone_deck_code"] = self.code
-            self.save_cb()
+            self.settings.pop("phone_deck_code", None)
         except Exception:
             pass
         self.changed.emit()
@@ -1062,6 +1175,16 @@ class AIChatService(QObject):
         except Exception:
             pass
 
+    def _scrub(self, text: str) -> str:
+        """Remove any known API key or token-like value from error text."""
+        out = str(text or "")
+        for key in self.keys().values():
+            if isinstance(key, str) and len(key) >= 6:
+                out = out.replace(key, "***")
+        out = re.sub(r"(?i)(key=)[^&\s'\"<>]+", r"\1***", out)
+        out = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-]+", r"\1***", out)
+        return out
+
     def send(self, provider: str, prompt: str, history=None, image_path: str = ""):
         provider = provider if provider in self.PROVIDERS else "claude"
         history = history or []
@@ -1071,7 +1194,7 @@ class AIChatService(QObject):
                 text = self._dispatch(provider, prompt, history, image_path)
                 self.reply.emit(provider, text)
             except Exception as e:
-                self.failed.emit(provider, str(e))
+                self.failed.emit(provider, self._scrub(str(e)))
 
         _run_thread(work)
 
@@ -1161,7 +1284,8 @@ class AIChatService(QObject):
             contents.append({"role": "model" if role == "assistant" else "user", "parts": [{"text": text}]})
         contents.append({"role": "user", "parts": parts})
         r = req.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                     params={"key": key}, json={"contents": contents}, timeout=60)
+                     headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                     json={"contents": contents}, timeout=60)
         data = r.json()
         if not r.ok:
             raise RuntimeError(data.get("error", {}).get("message") or f"HTTP {r.status_code}")

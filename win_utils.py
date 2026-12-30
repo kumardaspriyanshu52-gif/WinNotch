@@ -1,6 +1,8 @@
 """Windows integrations + small helpers for WinNotch."""
 from __future__ import annotations
 
+import base64
+import copy
 import ctypes
 import datetime as _dt
 import json
@@ -39,7 +41,6 @@ DEFAULT_SETTINGS = {
     "wallpaper_current": "",
     "wallpaper_fit": "Fill",
     "wallpaper_rotation": "Off",
-    "phone_deck_code": "",
     "phone_deck_mode": "Music",
     "discord_client_id": "",
     "discord_access_token": "",
@@ -72,6 +73,92 @@ def log(msg: str) -> None:
         pass
 
 
+# ------------------------------------------------------------------ secrets (Windows DPAPI)
+_DPAPI_PREFIX = "dpapi:"
+_CRYPTPROTECT_UI_FORBIDDEN = 0x01
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _dpapi_transform(data: bytes, protect: bool) -> bytes | None:
+    """Encrypt/decrypt bytes for the current Windows user via DPAPI."""
+    if not data:
+        return None
+    try:
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        buf = ctypes.create_string_buffer(data, len(data))
+        pin = _DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        pout = _DATA_BLOB()
+        if protect:
+            fn = crypt32.CryptProtectData
+            fn.argtypes = [ctypes.POINTER(_DATA_BLOB), wintypes.LPCWSTR, ctypes.c_void_p,
+                           ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_DATA_BLOB)]
+        else:
+            fn = crypt32.CryptUnprotectData
+            fn.argtypes = [ctypes.POINTER(_DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p,
+                           ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_DATA_BLOB)]
+        fn.restype = wintypes.BOOL
+        if not fn(ctypes.byref(pin), None, None, None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(pout)):
+            return None
+        try:
+            return ctypes.string_at(pout.pbData, pout.cbData)
+        finally:
+            kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+            kernel32.LocalFree.restype = ctypes.c_void_p
+            kernel32.LocalFree(ctypes.cast(pout.pbData, ctypes.c_void_p))
+    except Exception:
+        return None
+
+
+def protect_secret(value) -> str:
+    text = "" if value is None else str(value)
+    if not text or text.startswith(_DPAPI_PREFIX):
+        return text
+    blob = _dpapi_transform(text.encode("utf-8"), True)
+    if blob is None:
+        return text
+    return _DPAPI_PREFIX + base64.b64encode(blob).decode("ascii")
+
+
+def unprotect_secret(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    if not value.startswith(_DPAPI_PREFIX):
+        return value
+    try:
+        blob = base64.b64decode(value[len(_DPAPI_PREFIX):])
+    except Exception:
+        return ""
+    raw = _dpapi_transform(blob, False)
+    if raw is None:
+        return ""
+    return raw.decode("utf-8", "replace")
+
+
+def _encrypt_settings(data: dict) -> dict:
+    out = copy.deepcopy(data)
+    keys = out.get("api_keys")
+    if isinstance(keys, dict):
+        out["api_keys"] = {str(k): protect_secret(v) for k, v in keys.items()}
+    tok = out.get("discord_access_token")
+    if isinstance(tok, str) and tok:
+        out["discord_access_token"] = protect_secret(tok)
+    return out
+
+
+def _decrypt_settings(data: dict) -> dict:
+    keys = data.get("api_keys")
+    if isinstance(keys, dict):
+        data["api_keys"] = {str(k): unprotect_secret(v) for k, v in keys.items()}
+    tok = data.get("discord_access_token")
+    if isinstance(tok, str) and tok:
+        data["discord_access_token"] = unprotect_secret(tok)
+    return data
+
+
 # ------------------------------------------------------------------ settings
 def load_settings() -> dict:
     data = dict(DEFAULT_SETTINGS)
@@ -80,6 +167,7 @@ def load_settings() -> dict:
             raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 data.update(raw)
+                _decrypt_settings(data)
     except Exception as e:
         log(f"settings load failed: {e!r}")
     return data
@@ -89,7 +177,7 @@ def save_settings(data: dict) -> None:
     try:
         APPDATA_DIR.mkdir(parents=True, exist_ok=True)
         tmp = SETTINGS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(_encrypt_settings(data), indent=2), encoding="utf-8")
         os.replace(tmp, SETTINGS_FILE)
     except Exception as e:
         log(f"settings save failed: {e!r}")
