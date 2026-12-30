@@ -1,0 +1,15 @@
+# Python build / cache artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Runtime data (settings/logs live in %APPDATA%\WinNotch, never in the repo,
+# but ignore them here too in case someone copies them in)
+settings.json
+*.log
+
+# Local captures / test output
+*.gif
+Screenshot_*.png
