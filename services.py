@@ -62,6 +62,28 @@ def _decode(b: bytes) -> str:
     return b.decode("utf-8", "replace")
 
 
+AI_SCREENSHOT_NAME = "winnotch_ai_screen.png"
+
+
+def ai_screenshot_path() -> str:
+    return os.path.join(tempfile.gettempdir(), AI_SCREENSHOT_NAME)
+
+
+def cleanup_ai_screenshot(path: str = "") -> None:
+    """Delete the temporary AI screenshot after use; only ever touches that exact file in %TEMP%."""
+    try:
+        target = os.path.abspath(path or ai_screenshot_path())
+        base = os.path.abspath(tempfile.gettempdir())
+        if os.path.normcase(os.path.dirname(target)) != os.path.normcase(base):
+            return
+        if os.path.basename(target).lower() != AI_SCREENSHOT_NAME:
+            return
+        if os.path.isfile(target):
+            os.remove(target)
+    except Exception:
+        pass
+
+
 # ====================================================================== web / YouTube / apps
 DEFAULT_WEB_SITES = [
     {"id": "ytmusic", "title": "YT Music", "subtitle": "youtube.com", "url": "https://music.youtube.com/", "icon": "ytmusic"},
@@ -1166,14 +1188,14 @@ class AIChatService(QObject):
         k = self.keys()
         return str(k.get(self.PROVIDERS.get(provider, {}).get("key", provider), "") or "")
 
-    def set_key(self, provider: str, key: str):
+    def set_key(self, provider: str, key: str) -> bool:
         keys = self.keys()
         keys[self.PROVIDERS.get(provider, {}).get("key", provider)] = (key or "").strip()
         self.settings["api_keys"] = keys
         try:
-            self.save_cb()
+            return self.save_cb() is not False
         except Exception:
-            pass
+            return False
 
     def _scrub(self, text: str) -> str:
         """Remove any known API key or token-like value from error text."""
@@ -1195,8 +1217,18 @@ class AIChatService(QObject):
                 self.reply.emit(provider, text)
             except Exception as e:
                 self.failed.emit(provider, self._scrub(str(e)))
+            finally:
+                # The provider is done with the screenshot (success, failure or
+                # cancelled UI request) - remove the temporary file safely.
+                if image_path:
+                    cleanup_ai_screenshot(image_path)
 
-        _run_thread(work)
+        try:
+            _run_thread(work)
+        except Exception as e:
+            if image_path:
+                cleanup_ai_screenshot(image_path)
+            self.failed.emit(provider, self._scrub(str(e)))
 
     def _dispatch(self, provider: str, prompt: str, history, image_path: str) -> str:
         key = self.key_for(provider)
@@ -1237,7 +1269,8 @@ class AIChatService(QObject):
         if image_path and os.path.isfile(image_path):
             import base64
             try:
-                img_b64 = base64.b64encode(open(image_path, "rb").read()).decode("ascii")
+                with open(image_path, "rb") as f:
+                    img_b64 = base64.b64encode(f.read()).decode("ascii")
             except Exception:
                 img_b64 = ""
 

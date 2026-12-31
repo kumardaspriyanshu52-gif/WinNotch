@@ -113,13 +113,17 @@ def _dpapi_transform(data: bytes, protect: bool) -> bytes | None:
         return None
 
 
+class SecretEncryptionError(RuntimeError):
+    """Raised when Windows DPAPI cannot encrypt a secret; never fall back to plaintext."""
+
+
 def protect_secret(value) -> str:
     text = "" if value is None else str(value)
     if not text or text.startswith(_DPAPI_PREFIX):
         return text
     blob = _dpapi_transform(text.encode("utf-8"), True)
     if blob is None:
-        return text
+        raise SecretEncryptionError("Windows DPAPI encryption failed")
     return _DPAPI_PREFIX + base64.b64encode(blob).decode("ascii")
 
 
@@ -173,14 +177,34 @@ def load_settings() -> dict:
     return data
 
 
-def save_settings(data: dict) -> None:
+def save_settings(data: dict) -> bool:
+    """Persist settings; refuse to write if any secret cannot be encrypted (fail closed)."""
+    tmp = None
     try:
         APPDATA_DIR.mkdir(parents=True, exist_ok=True)
+        # _encrypt_settings raises SecretEncryptionError before anything is written,
+        # so a failed DPAPI call can never leave an API key/token in plaintext on disk.
+        payload = _encrypt_settings(data)
         tmp = SETTINGS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(_encrypt_settings(data), indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         os.replace(tmp, SETTINGS_FILE)
+        return True
+    except SecretEncryptionError:
+        log("settings save cancelled: Windows DPAPI could not encrypt secrets; nothing was written")
+        try:
+            if tmp is not None and tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        return False
     except Exception as e:
         log(f"settings save failed: {e!r}")
+        try:
+            if tmp is not None and tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        return False
 
 
 # ------------------------------------------------------------------ formatting

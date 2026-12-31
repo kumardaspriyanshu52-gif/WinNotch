@@ -98,7 +98,7 @@ class AppContext(QObject):
 
     # ---------------------------------------------------------------- settings
     def save_settings(self):
-        win_utils.save_settings(self.settings)
+        return win_utils.save_settings(self.settings)
 
     def set_hover_expand(self, value: bool):
         value = bool(value)

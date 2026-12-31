@@ -4,7 +4,6 @@ from __future__ import annotations
 import ctypes
 import datetime as _dt
 import os
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -673,14 +672,17 @@ class AiChatPage(Pane):
         self._busy = True
         img = ""
         if self._attached:
-            img = os.path.join(tempfile.gettempdir(), "winnotch_ai_screen.png")
+            img = services.ai_screenshot_path()
+            if not os.path.isfile(img):
+                img = ""
+                services.cleanup_ai_screenshot()
         hist = list(self._history[:-1])
         provider = self._provider
         if self._attached:
             self._attached = False
             self.see_btn.set_text("See Screen")
             self.see_btn.set_kind("ghost")
-        self.ctx.ai_chat.send(provider, text, hist, img if os.path.isfile(img) else "")
+        self.ctx.ai_chat.send(provider, text, hist, img)
 
     def _on_reply(self, provider: str, text: str):
         if not self._busy or self._pending is None:
@@ -706,21 +708,28 @@ class AiChatPage(Pane):
         QTimer.singleShot(0, self._scroll_bottom)
 
     def _clear(self):
+        was_busy = self._busy
         clear_layout(self.msg_lay)
         self.msg_lay.addStretch(0)
         self._rows = []
         self._history = []
+        self._attached = False
+        self.see_btn.set_text("See Screen")
+        self.see_btn.set_kind("ghost")
         self._pending = None
         self._busy = False
         self._set_empty_visible(True)
+        if not was_busy:
+            services.cleanup_ai_screenshot()
 
     def _toggle_see_screen(self):
         if self._attached:
             self._attached = False
             self.see_btn.set_text("See Screen")
             self.see_btn.set_kind("ghost")
+            services.cleanup_ai_screenshot()
             return
-        path = os.path.join(tempfile.gettempdir(), "winnotch_ai_screen.png")
+        path = services.ai_screenshot_path()
         ok = False
         try:
             ok = bool(self.ctx.ai_chat.capture_screen(path))
@@ -732,6 +741,7 @@ class AiChatPage(Pane):
             self.see_btn.set_kind("primary")
             toast(self.ctx, "Screen will be attached to your next message", "success")
         else:
+            services.cleanup_ai_screenshot(path)
             toast(self.ctx, "Could not capture the screen", "warn")
 
     def _connect(self):
@@ -750,11 +760,18 @@ class AiChatPage(Pane):
                 toast(self.ctx, f"Freebuff will use local Ollama ({text.strip() or 'default'})", "success")
             return
         cur = self.ctx.ai_chat.key_for(provider)
-        text, ok = QInputDialog.getText(self, f"Connect {label}", f"{label} API key (stored locally):",
+        text, ok = QInputDialog.getText(self, f"Connect {label}",
+                                        f"{label} API key (encrypted locally with Windows DPAPI):",
                                         QLineEdit.EchoMode.Password, cur)
         if ok:
-            self.ctx.ai_chat.set_key(provider, text)
-            toast(self.ctx, f"{label} key {'saved' if text.strip() else 'removed'}", "success" if text.strip() else "info")
+            saved = self.ctx.ai_chat.set_key(provider, text)
+            if saved:
+                toast(self.ctx, f"{label} key {'saved' if text.strip() else 'removed'}",
+                      "success" if text.strip() else "info")
+            elif text.strip():
+                toast(self.ctx, f"Could not encrypt {label} key on disk — kept for this session only", "error")
+            else:
+                toast(self.ctx, f"Could not save settings — {label} key may return on restart", "warn")
 
     def on_show(self):
         QTimer.singleShot(0, lambda: self.input.setFocus())

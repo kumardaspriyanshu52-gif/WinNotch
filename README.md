@@ -33,10 +33,10 @@ and Windows notifications), requests and qrcode.
 | **Controls** | Brightness & volume sliders, Wi-Fi, Bluetooth, Night light, Focus, Sound and Mic tiles, power modes (Battery / Balanced / Performance), **Easy Snap** and **Volume Mixer** sub-pages. |
 | **Launcher** | Screenshot, Snip, Record (animated GIF) tiles, **Add shortcut** apps, and a Recents strip of your latest captures. |
 | **Calls** | Live microphone ring (click to mute), **Speakers Test** tone, live mic level, **Check camera**. |
-| **Phone Deck** | Turns your phone into a remote for this PC over local Wi-Fi: media, trackpad, apps, volume, screenshot, lock and sleep. Built-in HTTP server (`:47825`), pairing code and QR. |
+| **Phone Deck** | Turns your phone into a remote for this PC over local Wi-Fi: media, trackpad, apps, volume, screenshot, lock and sleep. Built-in HTTP server (`:47825`), fresh per-session pairing code and QR. |
 | **Terminal** | Built-in multi-tab command line with PowerShell / CMD / folder tabs. |
 | **GitHub** | Contribution graph for the year with repo list and stats. |
-| **AiChat** | Chat with Claude, ChatGPT, Gemini or Freebuff (local Ollama) using your API keys or CLI; **See Screen** attaches a screenshot; **Connect** stores keys. |
+| **AiChat** | Chat with Claude, ChatGPT, Gemini or Freebuff (local Ollama/CLI) using **your own** API keys or local CLI login; **See Screen** attaches a screenshot for one message; **Connect** stores keys encrypted per Windows user. |
 | **AiUsage** | Today / 7 days / all-time usage and cost cards scanned from installed AI CLIs. |
 | **Discord** | Local IPC RPC via your Discord application's Client ID (+ optional token): quick-join voice channels from the notch. |
 | **Files** | File browser starting in Pictures: back / up / home / refresh / reveal, open folders, reveal files in Explorer. |
@@ -139,20 +139,75 @@ This swaps the real SMTC media service for four simulated tracks with generated 
 - **Web apps** open through Microsoft Edge or Chrome with `--app=<url>` (chromeless window).
 - **Notifications** use the WinRT `UserNotificationListener`; if Windows has notification access
   disabled the pane explains it and shows an empty state.
-- **Phone Deck** serves a small web app on `http://<this PC's LAN IP>:47825/`. Open it on a phone on
-  the same Wi-Fi, enter the pairing code shown in the pane (or scan the QR) and use media, trackpad,
-  apps, volume, screenshot, lock and sleep buttons. Stop it from the tray menu or the pane.
+- **Phone Deck** serves a small web app on `http://<this PC's LAN IP>:47825/` (it binds only that
+  LAN address, not `0.0.0.0`). Open it on a phone on the same Wi-Fi, enter the pairing code shown in
+  the pane (or scan the QR) and use media, trackpad, apps, volume, screenshot, lock and sleep
+  buttons. Stop it from the tray menu or the pane.
+  - **Pairing code:** a new random 6-digit code is generated with the OS CSPRNG every time Phone
+    Deck starts and is never written to disk. Restarting Phone Deck invalidates the old code;
+    re-enter the new code on your phone.
+  - **Lockout:** after 5 failed attempts from one phone IP, that IP is blocked for 60 seconds
+    (HTTP 429), including attempts with the correct code during the lockout. Failed attempts are
+    logged with IP/count only, never the guessed code.
+  - **Requests:** state-changing commands use `POST /api/action` only (`GET` returns 405) and
+    require a JSON body, the `X-WinNotch: 1` header, a same-origin `Origin` when sent by a browser,
+    and a 4 KB size limit. Actions, app names and mouse-move amounts are allow-listed/range-checked.
+    Responses include `Content-Security-Policy`, `X-Frame-Options: DENY`,
+    `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+  - **Transport:** the server is plain HTTP on your local network (no TLS). Use it only on trusted
+    home/work Wi-Fi — do not expose port `47825` to the internet or use it on public Wi-Fi.
 - **Launcher → Record** captures the screen with Pillow and writes an animated GIF to
   `Pictures\WinNotch`.
-- **AiChat** supports Claude / ChatGPT / Gemini API keys (stored in settings) or a local Ollama
-  model via Freebuff. **Connect** manages keys; **See Screen** attaches the current screen.
+- **AiChat** supports Claude / ChatGPT / Gemini using your own API keys, or local Ollama / local
+  CLI via Freebuff and CLI fallback. **Connect** manages keys; **See Screen** attaches the current
+  screen to your next cloud message only. See **AI providers, API keys & privacy** below.
 - **Discord** talks to the local Discord desktop app over its IPC pipe using your own application
   Client ID (optional token for full voice control). Enter them in the Discord tab and **Save &
-  Connect**.
+  Connect**. The optional Discord token is encrypted with Windows DPAPI like the AI keys.
 - **Wallpapers** uses the images in the chosen folder (default `Pictures\Wallpapers`) — WinNotch
   ships no bundled wallpapers.
 - **Memory → Clean RAM / Deep Clean** trims process working sets; **Scan / Clean temp** totals and
   removes temp files. **Keep RAM low** is a reminder preference.
+
+### AI providers, API keys & privacy
+
+WinNotch ships with **no API keys** and has no shared, default, fallback or server-side keys. Each
+user enters their own key in the **AiChat** tab with **Connect** (a masked password-style dialog for
+the selected provider: Claude → Anthropic, ChatGPT → OpenAI, Gemini → Google).
+
+- **Keys are per Windows user and per installation.** They are stored in
+  `%APPDATA%\WinNotch\settings.json`, which Windows keeps separate for each Windows account.
+  Nothing is synced, proxied or shared between installations, and no WinNotch server exists.
+- **Encrypted at rest with Windows DPAPI.** Before writing settings, `api_keys` values and
+  `discord_access_token` are encrypted with `CryptProtectData` (Windows Data Protection API), tied
+  to the current Windows user and PC. A copied `settings.json` cannot be decrypted by another
+  Windows account or machine — decryption fails closed to empty, so no other key is used. Existing
+  plaintext values migrate to encrypted form automatically the next time settings are saved. The
+  live settings stay in memory so the selected provider works while the app runs.
+- **Fail closed.** If Windows DPAPI encryption fails, WinNotch refuses to write the settings file
+  (the old file stays intact, no plaintext key is ever written). The AI chat still reports the
+  failure: the key remains usable in memory for the current session only and a toast tells you it
+  could not be encrypted on disk.
+- **Cloud providers (bring your own key, pay your own bill).** Claude, ChatGPT and Gemini requests
+  go directly from your PC over HTTPS to the official provider APIs; keys are sent in request
+  headers (`x-api-key`, `Authorization: Bearer`, `x-goog-api-key`), never in URLs. The prompt, up to
+  the last 10 chat turns, and an attached screenshot (if **See Screen** was used) are sent to the
+  provider you selected. Usage is billed by that provider to **your own account/key** — WinNotch
+  has no billing, credits or shared key. AI error messages are scrubbed of stored keys, `key=…`
+  values and `Bearer …` tokens before being shown, and keys are not written to the app log.
+- **Local options (Freebuff).** Freebuff needs no account: it tries a local Ollama server at
+  `http://127.0.0.1:11434` (using the model set in **Connect**, or the first installed model) and
+  otherwise falls back to an installed local `claude` CLI if present. Local Ollama never receives
+  a screen capture. Claude and Gemini also fall back to their locally installed CLI (`claude -p` /
+  `gemini -p`) when no API key is set, using that CLI's own local login. CLI fallbacks run only on
+  your PC; they are not reachable from the Phone Deck or network.
+- **See Screen cleanup.** **See Screen** captures the full display to
+  `%TEMP%\winnotch_ai_screen.png` and attaches it to the next message only. The temporary file is
+  deleted after the provider request finishes (success or failure), and also if you cancel the
+  attachment by toggling **See Screen** off, press **Clear**, or a capture fails.
+- **Clipboard note.** Pasting a key into **Connect** can leave it in WinNotch's in-memory Clipboard
+  history for that session; click **Clear** in the Clipboard tab afterwards if you want it removed
+  from the UI. (Clipboard history is not written to disk unless you pin a snippet.)
 
 ### Screenshots
 
@@ -209,7 +264,7 @@ Every capture is copied to the clipboard **and** saved as a PNG in
 | `assets\winnotch.ico`, `assets\winnotch_256.png` | App / shortcut / tray icon. |
 | `WinNotch.vbs` | Silent launcher. |
 | `requirements.txt` | Python packages used by WinNotch. |
-| `%APPDATA%\WinNotch\settings.json` | Saved settings (hover, screen, shelf, web sites, API keys, Discord, wallpapers, phone deck, …). |
+| `%APPDATA%\WinNotch\settings.json` | Saved settings (hover, screen, shelf, web sites, wallpapers, phone deck, …). AI API keys and the Discord token are DPAPI-encrypted per Windows user; no Phone Deck pairing code is stored. |
 | `%APPDATA%\WinNotch\winnotch.log` | Runtime log (startup, errors). Check first if something misbehaves. |
 | `<Pictures>\WinNotch\` | Saved screenshots and GIF recordings. |
 
@@ -239,7 +294,9 @@ Every capture is copied to the clipboard **and** saved as a PNG in
   scans, GitHub/AI usage, wallpapers and temp cleaning run in background threads.
 - **Web apps** require Microsoft Edge or Google Chrome installed; otherwise the URL opens in the
   default browser.
-- **Phone Deck** binds `0.0.0.0:47825` on your local network — use it on trusted Wi-Fi only.
+- **Phone Deck** binds only your PC's LAN IP on port `47825` (not `0.0.0.0`), requires a fresh
+  per-session pairing code, and locks out an IP for 60 s after 5 failed attempts. It is still
+  plain HTTP with no TLS — use it on trusted Wi-Fi only.
 - The notch is an always-on-top tool window; full-screen exclusive games may cover it.
 - Screen captures use Pillow's `ImageGrab` in physical pixels; the region overlay converts correctly
   for display scaling and multi-monitor layouts.
