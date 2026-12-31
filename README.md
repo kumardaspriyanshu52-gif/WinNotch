@@ -88,6 +88,20 @@ python.exe C:\path\to\WinNotch\main.py
 
 This swaps the real SMTC media service for four simulated tracks with generated album art.
 
+### Build a standalone Windows executable
+
+Prebuilt `WinNotch.exe` files are attached to the GitHub **Releases** page (single-file, no Python
+required). To build one from source:
+
+```powershell
+pip install -r requirements.txt pyinstaller
+python -m PyInstaller --noconfirm --clean WinNotch.spec
+```
+
+The result is `dist\WinNotch.exe`. The executable is unsigned, so Windows SmartScreen may show an
+"unknown publisher" warning on first launch. User settings and logs still live in
+`%APPDATA%\WinNotch`.
+
 ---
 
 ## Using the notch

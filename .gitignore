@@ -5,6 +5,10 @@ __pycache__/
 .venv/
 venv/
 
+# PyInstaller output (release executables are attached to GitHub Releases)
+build/
+dist/
+
 # Runtime data (settings/logs live in %APPDATA%\WinNotch, never in the repo,
 # but ignore them here too in case someone copies them in)
 settings.json
